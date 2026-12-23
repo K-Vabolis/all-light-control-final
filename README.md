@@ -43,6 +43,12 @@ If you move the folder, delete `setup_done.txt` and run the script again.
 - **Change colour every:** cycles through the presets on a timer
 - **Turn off:** switches the selected lights off
 
+## Troubleshooting
+
+`light_report.bat` tests the colours on the case lighting and fans and writes `Light_Report.txt`. Run `All_Light_Control.bat` once first so the `MysticLightSDK` folder exists, exit it from the tray, then run the report from the same folder.
+
+The report includes your motherboard, Windows version, running RGB programs and the OpenRGB log. Check it for personal details, such as your Windows username, before sharing.
+
 ## Warning
 
 The script runs as administrator, downloads and installs software, sets MSI services to start automatically, closes any running OpenRGB, creates a startup task and removes an older "OpenRGB Autostart" task. Read it before running. Use at your own risk.
