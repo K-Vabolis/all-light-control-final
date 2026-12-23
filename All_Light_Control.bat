@@ -3,10 +3,23 @@ setlocal
 title All Light Control
 set "BATDIR=%~dp0"
 
+set "BATFILE=%~f0"
+set "MODE=%~1"
+
 :: ---- Self-elevate to administrator (the Mystic Light SDK needs it) ----
 net session >nul 2>&1
 if %errorlevel% neq 0 (
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    if "%~1"=="" (
+        powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    ) else (
+        powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%~1' -Verb RunAs"
+    )
+    exit /b
+)
+
+:: ---- Already set up: reopen without a console window ----
+if "%~1"=="" if exist "%~dp0setup_done.txt" (
+    start "" conhost.exe --headless cmd.exe /c ""%~f0" /show"
     exit /b
 )
 
@@ -21,6 +34,25 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 function Step($text) { Write-Host ''; Write-Host "== $text" -ForegroundColor Cyan }
+
+# ---- Only one copy: opening it again just shows the window ----
+$isNew = $false
+$mutex = New-Object System.Threading.Mutex($true, 'Local\AllLightControl', [ref]$isNew)
+$showEvent = New-Object System.Threading.EventWaitHandle($false, 'AutoReset', 'Local\AllLightControlShow')
+if (-not $isNew) {
+    if ($env:MODE -ne '/tray') { [void]$showEvent.Set() }
+    exit
+}
+
+$taskName = 'All Light Control'
+function Enable-Autostart {
+    $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument ('--headless cmd.exe /c ""{0}" /tray"' -f $env:BATFILE)
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+}
 
 try {
     # ================= SETUP: basics for a fresh PC =================
@@ -178,7 +210,11 @@ public static class ML {
     [void][ML]::SetDllDirectory($dllDir)
 
     Step 'Starting the Mystic Light SDK'
-    $rc = [ML]::MLAPI_Initialize()
+    for ($t = 0; $t -lt 30; $t++) {
+        $rc = [ML]::MLAPI_Initialize()
+        if ($rc -eq 0) { break }
+        Start-Sleep -Seconds 2
+    }
     if ($rc -ne 0) {
         throw "Could not start the Mystic Light SDK (code $rc).`n`nMake sure MSI Center is running and Mystic Light is installed inside it (MSI Center, Features, Mystic Light), then run this again."
     }
@@ -243,9 +279,13 @@ public static class ML {
         1..4 | ForEach-Object { [void](Str) }
         $modes = $br.ReadUInt16()
         [void]$br.ReadInt32()
+        $modeList = @()
         for ($i = 0; $i -lt $modes; $i++) {
-            [void](Str); [void]$br.ReadBytes(36)
+            $start = [int]$br.BaseStream.Position
+            $modeName = Str; [void]$br.ReadBytes(36)
             $n = $br.ReadUInt16(); [void]$br.ReadBytes(4 * $n)
+            $raw = [byte[]]$data[$start..([int]$br.BaseStream.Position - 1)]
+            $modeList += @{ Index = $i; Name = $modeName; Raw = $raw; Colours = [int]$n }
         }
         $zones = $br.ReadUInt16()
         for ($i = 0; $i -lt $zones; $i++) {
@@ -254,7 +294,7 @@ public static class ML {
         }
         $leds = $br.ReadUInt16()
         for ($i = 0; $i -lt $leds; $i++) { [void](Str); [void]$br.ReadUInt32() }
-        return @{ Id = $id; Type = $type; Name = $name; Colours = [int]$br.ReadUInt16() }
+        return @{ Id = $id; Type = $type; Name = $name; Modes = $modeList; Colours = [int]$br.ReadUInt16() }
     }
 
     try {
@@ -335,6 +375,7 @@ public static class ML {
         if ($combo.SelectedIndex -eq 0) { $targets = 0..($types.Count - 1) }
         else { $targets = @($combo.SelectedIndex - 1) }
 
+        $script:isOff = (($r + $g + $b) -eq 0)
         $lines = @()
 
         foreach ($d in $targets) {
@@ -376,10 +417,63 @@ public static class ML {
         }
         $logBox.Text = ($lines -join "`r`n")
         $status.Text = 'Applied.'
+        "$r,$g,$b,$($fix.Value),$($combo.SelectedIndex)" | Set-Content -LiteralPath $settingsFile
     }
 
+    # ================= Sleep handling =================
+    function Set-SleepOff {
+        # A hardware mode stays on the stick during sleep, direct mode can fall back to rainbow
+        foreach ($d in $rgbDevices) {
+            try {
+                $mode = $d.Modes | Where-Object { $_.Name -eq 'Off' } | Select-Object -First 1
+                if (-not $mode) { $mode = $d.Modes | Where-Object { $_.Name -eq 'Static' } | Select-Object -First 1 }
+                if ($mode) {
+                    $raw = [byte[]]$mode.Raw.Clone()
+                    for ($i = $raw.Length - 4 * $mode.Colours; $i -lt $raw.Length; $i++) { $raw[$i] = 0 }
+                    $data = New-Object System.Collections.Generic.List[byte]
+                    $data.AddRange([BitConverter]::GetBytes([uint32](8 + $raw.Length)))
+                    $data.AddRange([BitConverter]::GetBytes([int]$mode.Index))
+                    $data.AddRange($raw)
+                    Send-Rgb $d.Id 1101 $data.ToArray()
+                }
+                if (-not $mode -or $mode.Name -ne 'Off') {
+                    $data = New-Object System.Collections.Generic.List[byte]
+                    $data.AddRange([BitConverter]::GetBytes([uint32](6 + 4 * $d.Colours)))
+                    $data.AddRange([BitConverter]::GetBytes([uint16]$d.Colours))
+                    $data.AddRange((New-Object byte[] (4 * $d.Colours)))
+                    Send-Rgb $d.Id 1050 $data.ToArray()
+                }
+            } catch {}
+        }
+        for ($d = 0; $d -lt $types.Count; $d++) {
+            if (($types[$d] -match 'DRAM|MEM|RAM') -and ($rgbDevices | Where-Object { $_.Type -eq 1 })) { continue }
+            for ($i = 0; $i -lt [int]$counts[$d]; $i++) {
+                try { [void][ML]::MLAPI_SetLedColor($types[$d], [uint32]$i, 0, 0, 0) } catch {}
+            }
+        }
+        Start-Sleep -Milliseconds 800
+    }
+
+    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Windows.Forms;
+public class PowerForm : Form {
+    public event EventHandler Suspending;
+    public event EventHandler Resumed;
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x218) {
+            int e = m.WParam.ToInt32();
+            if (e == 0x4 && Suspending != null) Suspending(this, EventArgs.Empty);
+            if (e == 0x12 && Resumed != null) Resumed(this, EventArgs.Empty);
+        }
+        base.WndProc(ref m);
+    }
+}
+'@
+
     # ================= Window =================
-    $form = New-Object System.Windows.Forms.Form
+    $settingsFile = Join-Path $env:BATDIR 'settings.txt'
+    $form = New-Object PowerForm
     $form.Text = 'All Light Control'
     $form.Size = New-Object System.Drawing.Size(400, 540)
     $form.StartPosition = 'CenterScreen'
@@ -484,28 +578,41 @@ public static class ML {
     $off.Add_Click({ Set-Light 0 0 0 })
     $fix.Add_ValueChanged({ $fixLbl.Text = "Fan blue fix: $($fix.Value)%" })
     $fix.Add_MouseUp({ Set-Light $preview.BackColor.R $preview.BackColor.G $preview.BackColor.B })
-    $form.Add_FormClosed({
-        try { [void][ML]::MLAPI_Release() } catch {}
-        if ($rgbClient) { $rgbClient.Close() }
-        if ($rgbServer) { Stop-Process -Id $rgbServer.Id -Force -ErrorAction SilentlyContinue }
-    })
+    # ---- Auto colour change ----
+    foreach ($ctl in $form.Controls) { if ($ctl.Top -ge 232) { $ctl.Top += 36 } }
+    $logBox.Height = 70
+    $form.Height -= 4
+    $cycleLbl = New-Object System.Windows.Forms.Label
+    $cycleLbl.Text = 'Change colour every:'
+    $cycleLbl.Location = New-Object System.Drawing.Point(20, 236)
+    $cycleLbl.Size = New-Object System.Drawing.Size(160, 20)
+    $form.Controls.Add($cycleLbl)
+    $cycle = New-Object System.Windows.Forms.ComboBox
+    $cycle.DropDownStyle = 'DropDownList'
+    $cycle.Location = New-Object System.Drawing.Point(200, 232)
+    $cycle.Size = New-Object System.Drawing.Size(165, 24)
+    [void]$cycle.Items.AddRange([object[]]@('Never', '30 minutes', '1 hour', '3 hours', '5 hours', '10 hours', '12 hours', '24 hours'))
+    $cycleMinutes = @(0, 30, 60, 180, 300, 600, 720, 1440)
+    $cycle.SelectedIndex = 0
+    $form.Controls.Add($cycle)
 
-    # ---- 10 preset colour buttons ----
-    foreach ($ctl in $form.Controls) { if ($ctl.Top -ge 142) { $ctl.Top += 92 } }
-    $form.Height += 92
+    # ---- 20 preset colour buttons ----
+    foreach ($ctl in $form.Controls) { if ($ctl.Top -ge 142) { $ctl.Top += 174 } }
+    $form.Height += 174
 
     $presets = @(
-        @('Crimson', 255, 0, 30),    @('Lava', 255, 70, 0),      @('Gold', 255, 170, 0),
-        @('Toxic', 60, 255, 0),      @('Mint', 0, 255, 130),     @('Ice blue', 0, 200, 255),
-        @('Electric', 0, 60, 255),   @('Purple', 140, 0, 255),   @('Hot pink', 255, 0, 130),
-        @('White', 255, 255, 255)
+        @('Blood', 200, 0, 0),      @('Crimson', 255, 0, 50),    @('Lava', 255, 60, 0),     @('Sunset', 255, 110, 30),
+        @('Amber', 255, 150, 0),    @('Gold', 255, 200, 0),      @('Lime', 170, 255, 0),    @('Toxic', 40, 255, 0),
+        @('Emerald', 0, 200, 80),   @('Mint', 0, 255, 160),      @('Aqua', 0, 255, 230),    @('Ice', 120, 220, 255),
+        @('Sky', 0, 150, 255),      @('Electric', 0, 60, 255),   @('Indigo', 60, 0, 255),   @('Purple', 140, 0, 255),
+        @('Magenta', 255, 0, 220),  @('Hot pink', 255, 0, 130),  @('Rose', 255, 90, 140),   @('White', 255, 255, 255)
     )
     for ($i = 0; $i -lt $presets.Count; $i++) {
         $p = $presets[$i]
         $btn = New-Object System.Windows.Forms.Button
         $btn.Text = $p[0]
-        $btn.Size = New-Object System.Drawing.Size(65, 40)
-        $btn.Location = New-Object System.Drawing.Point((20 + ($i % 5) * 70), (142 + [math]::Floor($i / 5) * 44))
+        $btn.Size = New-Object System.Drawing.Size(83, 30)
+        $btn.Location = New-Object System.Drawing.Point((20 + ($i % 4) * 87), (142 + [math]::Floor($i / 4) * 34))
         $btn.FlatStyle = 'Flat'
         $btn.BackColor = [System.Drawing.Color]::FromArgb($p[1], $p[2], $p[3])
         # black text on light colours, white text on dark ones
@@ -518,7 +625,219 @@ public static class ML {
         $form.Controls.Add($btn)
     }
 
-    [void]$form.ShowDialog()
+    # ================= Dark gaming theme =================
+    Add-Type -Namespace Ui -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+public static extern int DwmSetWindowAttribute(System.IntPtr h, int attr, ref int value, int size);
+[System.Runtime.InteropServices.DllImport("shell32.dll")]
+public static extern int SetCurrentProcessExplicitAppUserModelID([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string id);
+'@
+    [void][Ui.Native]::SetCurrentProcessExplicitAppUserModelID('AllLightControl.App')
+
+    function Rgb($r, $g, $b) { [System.Drawing.Color]::FromArgb($r, $g, $b) }
+    $bg = Rgb 11 13 19; $card = Rgb 22 26 37; $text = Rgb 228 232 240; $dim = Rgb 130 140 162
+
+    # Custom icon: a hexagon with a colour sweep and a lightning bolt
+    function New-AppIcon {
+        $bmp = New-Object System.Drawing.Bitmap(64, 64)
+        $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+        $gfx.SmoothingMode = 'AntiAlias'
+        $hex = [System.Drawing.Point[]]@('32,1', '59,16', '59,48', '32,63', '5,48', '5,16' | ForEach-Object { $p = $_ -split ','; New-Object System.Drawing.Point([int]$p[0], [int]$p[1]) })
+        $sweep = New-Object System.Drawing.Drawing2D.LinearGradientBrush((New-Object System.Drawing.Point(0, 0)), (New-Object System.Drawing.Point(64, 64)), (Rgb 0 230 255), (Rgb 255 0 150))
+        $gfx.FillPolygon($sweep, $hex)
+        $inner = New-Object System.Drawing.SolidBrush($bg)
+        $gfx.TranslateTransform(32, 32); $gfx.ScaleTransform(0.78, 0.78); $gfx.TranslateTransform(-32, -32)
+        $gfx.FillPolygon($inner, $hex)
+        $bolt = [System.Drawing.Point[]]@('37,8', '17,36', '29,36', '25,57', '48,26', '35,26' | ForEach-Object { $p = $_ -split ','; New-Object System.Drawing.Point([int]$p[0], [int]$p[1]) })
+        $gfx.FillPolygon($sweep, $bolt)
+        $gfx.Dispose()
+        return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+    }
+    $appIcon = New-AppIcon
+    $form.Icon = $appIcon
+
+    $form.BackColor = $bg
+    $form.ForeColor = $text
+    $form.Font = New-Object System.Drawing.Font('Bahnschrift', 9)
+    $form.AutoScaleMode = 'None'
+
+    # Header banner above everything else
+    foreach ($ctl in $form.Controls) { $ctl.Top += 56 }
+    $form.Height += 56
+    $header = New-Object System.Windows.Forms.Panel
+    $header.Size = New-Object System.Drawing.Size(400, 56)
+    $titleFont = New-Object System.Drawing.Font('Bahnschrift', 17, [System.Drawing.FontStyle]::Bold)
+    $header.Add_Paint({
+        param($s, $e)
+        $e.Graphics.DrawIcon($appIcon, (New-Object System.Drawing.Rectangle(20, 10, 36, 36)))
+        $brush = New-Object System.Drawing.SolidBrush($text)
+        $e.Graphics.DrawString('ALL LIGHT CONTROL', $titleFont, $brush, 66, 14)
+        $line = New-Object System.Drawing.SolidBrush($script:accent)
+        $e.Graphics.FillRectangle($line, 20, 52, 345, 3)
+        $brush.Dispose(); $line.Dispose()
+    })
+    $form.Controls.Add($header)
+
+    foreach ($ctl in $form.Controls) {
+        if ($ctl -is [System.Windows.Forms.Button]) {
+            $ctl.FlatStyle = 'Flat'
+            $ctl.Cursor = 'Hand'
+            $ctl.Text = $ctl.Text.ToUpper()
+            if ($ctl.Width -gt 100) { $ctl.BackColor = $card; $ctl.ForeColor = $text }
+            else { $ctl.FlatAppearance.BorderSize = 0; $ctl.Font = New-Object System.Drawing.Font('Bahnschrift', 8) }
+        }
+    }
+    $combo.FlatStyle = 'Flat'; $combo.BackColor = $card; $combo.ForeColor = $text
+    $fix.BackColor = $bg
+    $cycle.FlatStyle = 'Flat'; $cycle.BackColor = $card; $cycle.ForeColor = $text
+    $hint.ForeColor = $dim
+    $logBox.BackColor = $card; $logBox.ForeColor = Rgb 90 255 170; $logBox.BorderStyle = 'None'
+    $logBox.Font = New-Object System.Drawing.Font('Consolas', 8.5)
+    $preview.BorderStyle = 'None'
+
+    # Accent follows the chosen colour
+    function Update-Accent {
+        $c = $preview.BackColor
+        $script:accent = if (($c.R + $c.G + $c.B) -lt 120) { $dim } else { $c }
+        foreach ($b in @($pick, $reapply, $off)) { $b.FlatAppearance.BorderColor = $script:accent }
+        $status.ForeColor = $script:accent
+        $header.Invalidate()
+    }
+    $preview.Add_BackColorChanged({ Update-Accent })
+    Update-Accent
+    $form.Add_HandleCreated({
+        $on = 1
+        [void][Ui.Native]::DwmSetWindowAttribute($form.Handle, 20, [ref]$on, 4)
+    })
+
+    # ================= Tray icon =================
+    $script:exiting = $false
+    $tray = New-Object System.Windows.Forms.NotifyIcon
+    $tray.Icon = $appIcon
+    $tray.Text = 'All Light Control'
+    $menu = New-Object System.Windows.Forms.ContextMenuStrip
+    $openItem = $menu.Items.Add('Open')
+    $autoItem = $menu.Items.Add('Start with Windows')
+    $exitItem = $menu.Items.Add('Exit')
+    $tray.ContextMenuStrip = $menu
+    $tray.Visible = $true
+
+    function Show-Window {
+        $form.Show()
+        $form.WindowState = 'Normal'
+        $form.Activate()
+    }
+    $openItem.Add_Click({ Show-Window })
+    $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq 'Left') { Show-Window } })
+    $autoItem.Add_Click({
+        if ($autoItem.Checked) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
+        else { Enable-Autostart }
+        $autoItem.Checked = -not $autoItem.Checked
+    })
+    $exitItem.Add_Click({
+        $script:exiting = $true
+        $form.Close()
+        [System.Windows.Forms.Application]::ExitThread()
+    })
+    $form.Add_FormClosing({
+        param($s, $e)
+        if (-not $script:exiting -and $e.CloseReason -eq 'UserClosing') {
+            $e.Cancel = $true
+            $form.Hide()
+        }
+    })
+
+    $wake = New-Object System.Windows.Forms.Timer
+    $wake.Interval = 8000
+    $wake.Add_Tick({
+        $wake.Stop()
+        try {
+            foreach ($d in $rgbDevices) { Send-Rgb $d.Id 1100 @() }
+            $styled.Clear()
+            Restore-Light
+        } catch { $status.Text = "Could not restore after sleep: $($_.Exception.Message)" }
+    })
+    $form.Add_Suspending({ $wake.Stop(); Set-SleepOff })
+    $form.Add_Resumed({ $wake.Stop(); $wake.Start() })
+
+    $showTimer = New-Object System.Windows.Forms.Timer
+    $showTimer.Interval = 500
+    $showTimer.Add_Tick({ if ($showEvent.WaitOne(0)) { Show-Window } })
+    $showTimer.Start()
+
+    function Restore-Light {
+        if (-not (Test-Path -LiteralPath $settingsFile)) { return }
+        $v = [int[]]((Get-Content -LiteralPath $settingsFile -TotalCount 1) -split ',')
+        $fix.Value = $v[3]
+        if ($v[4] -lt $combo.Items.Count) { $combo.SelectedIndex = $v[4] }
+        $preview.BackColor = [System.Drawing.Color]::FromArgb($v[0], $v[1], $v[2])
+        Set-Light $v[0] $v[1] $v[2]
+    }
+
+    # ---- Autostart: switched on once, at first setup ----
+    $done = Join-Path $env:BATDIR 'setup_done.txt'
+    $firstRun = -not (Test-Path -LiteralPath $done)
+    if ($firstRun) {
+        Enable-Autostart
+        # The older scripts' OpenRGB autostart would clash with this one
+        Unregister-ScheduledTask -TaskName 'OpenRGB Autostart' -Confirm:$false -ErrorAction SilentlyContinue
+        'ok' | Set-Content -LiteralPath $done
+    }
+    $autoItem.Checked = [bool](Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)
+
+    if ($firstRun) {
+        # Restart without the console window
+        $tray.Dispose()
+        if ($rgbClient) { $rgbClient.Close() }
+        if ($rgbServer) { Stop-Process -Id $rgbServer.Id -Force -ErrorAction SilentlyContinue }
+        [void][ML]::MLAPI_Release()
+        $mutex.Dispose()
+        Start-Process conhost.exe -ArgumentList ('--headless cmd.exe /c ""{0}" /show"' -f $env:BATFILE)
+        exit
+    }
+
+    # ---- Auto colour change: remembers its schedule across restarts ----
+    $cycleFile = Join-Path $env:BATDIR 'cycle.txt'
+    $script:nextPreset = 0
+    $script:lastChange = Get-Date
+    if (Test-Path -LiteralPath $cycleFile) {
+        $v = (Get-Content -LiteralPath $cycleFile -TotalCount 1) -split ','
+        $cycle.SelectedIndex = [int]$v[0]
+        $script:nextPreset = [int]$v[1]
+        $script:lastChange = New-Object DateTime([long]$v[2])
+    }
+    function Save-Cycle { "$($cycle.SelectedIndex),$($script:nextPreset),$($script:lastChange.Ticks)" | Set-Content -LiteralPath $cycleFile }
+    function Reset-Cycle { $script:lastChange = Get-Date; Save-Cycle }
+    $cycle.Add_SelectedIndexChanged({ Reset-Cycle })
+    $pick.Add_Click({ Reset-Cycle })
+    foreach ($ctl in $form.Controls) {
+        if ($ctl -is [System.Windows.Forms.Button] -and $ctl.Width -eq 83) { $ctl.Add_Click({ Reset-Cycle }) }
+    }
+
+    $cycleTimer = New-Object System.Windows.Forms.Timer
+    $cycleTimer.Interval = 30000
+    $cycleTimer.Add_Tick({
+        $minutes = $cycleMinutes[$cycle.SelectedIndex]
+        if ($minutes -eq 0 -or ((Get-Date) - $script:lastChange).TotalMinutes -lt $minutes) { return }
+        $c = $preview.BackColor
+        if (($c.R + $c.G + $c.B) -eq 0 -or $script:isOff) { return }   # stay off if turned off
+        $p = $presets[$script:nextPreset % $presets.Count]
+        $script:nextPreset = ($script:nextPreset + 1) % $presets.Count
+        $preview.BackColor = [System.Drawing.Color]::FromArgb($p[1], $p[2], $p[3])
+        try { Set-Light $p[1] $p[2] $p[3] } catch { $status.Text = "Auto change failed: $($_.Exception.Message)" }
+        Reset-Cycle
+    })
+    $cycleTimer.Start()
+
+    $null = $form.Handle   # needed to hear sleep messages while hidden
+    Restore-Light
+    if ($env:MODE -ne '/tray') { Show-Window }
+    [System.Windows.Forms.Application]::Run()
+
+    $tray.Dispose()
+    try { [void][ML]::MLAPI_Release() } catch {}
+    if ($rgbClient) { $rgbClient.Close() }
+    if ($rgbServer) { Stop-Process -Id $rgbServer.Id -Force -ErrorAction SilentlyContinue }
 }
 catch {
     [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'All Light Control', 'OK', 'Error')
